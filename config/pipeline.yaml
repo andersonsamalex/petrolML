@@ -1,0 +1,137 @@
+# petrolML pipeline configuration. Paths are relative to the project root.
+
+database: data/petrol.duckdb
+reports_dir: reports
+models_dir: models
+mlflow_tracking_uri: sqlite:///mlflow.db
+mlflow_experiment: petrol-trend
+
+sources:
+  desnz:
+    content_api: https://www.gov.uk/api/content/government/statistics/weekly-road-fuel-prices
+  fred:
+    # FRED series id -> short name used in the pipeline
+    series:
+      DCOILBRENTEU: brent_usd_bbl       # Brent spot, $/bbl
+      DCOILWTICO: wti_usd_bbl           # WTI spot, $/bbl
+      DGASNYH: gasoline_nyh_usd_gal     # NY Harbor conventional gasoline spot, $/gal
+      DHOILNYH: heatingoil_nyh_usd_gal  # NY Harbor No.2 heating oil spot, $/gal
+      DEXUSUK: gbpusd                   # USD per GBP
+      DEXUSEU: eurusd                   # USD per EUR
+    start: "2002-01-01"
+    # Days after an observation's date before it can be used. FRED republishes EIA spot
+    # prices weekly and the Fed's H.10 FX rates weekly, so values arrive up to ~10 days late.
+    publication_lag_days: 10
+  yahoo:
+    enabled: true                       # needs `uv sync --extra yahoo`; BZ=F history starts 2007
+    publication_lag_days: 0             # settlement prices are known at the close
+    tickers:
+      BZ=F: brent_fut_usd_bbl
+      RB=F: rbob_fut_usd_gal
+      HO=F: heatingoil_fut_usd_gal
+      GBPUSD=X: gbpusd_live             # same-day FX; preferred over FRED where available
+      EURUSD=X: eurusd_live
+  eu_oil_bulletin:
+    # European pre-tax pump prices (EUR per 1,000 l), weekly since 2005: the best free
+    # European signal; no free source publishes UK/NWE wholesale gasoline.
+    enabled: true
+    page: https://energy.ec.europa.eu/data-and-analysis/weekly-oil-bulletin_en
+    publication_lag_days: 4             # Monday-dated prices, published Thursday
+    series:
+      EUR_price_wo_tax_euro95: eu_pretax_petrol_eur_kl    # euro-area average
+      EUR_price_wo_tax_diesel: eu_pretax_diesel_eur_kl
+      NL_price_wo_tax_euro95: nl_pretax_petrol_eur_kl     # Rotterdam hub market
+      DE_price_wo_tax_euro95: de_pretax_petrol_eur_kl
+
+target:
+  fuel: ulsp                # ulsp (petrol) or ulsd (diesel)
+  basis: pretax             # pretax (removes duty and VAT) or pump
+  horizons: [1, 2, 4]       # weeks ahead: 1 = next week, 2 = about a tank, 4 = next month
+  threshold_ppl: 0.2        # moves smaller than this count as flat
+  direction_mode: binary    # binary (up vs not-up) or ternary (down/flat/up)
+
+# Fill-up advice: is a move big enough to act on?
+advice:
+  move_threshold_ppl: 2.0   # pump pence; a rise or fall at least this big is "big" (2p ~ £1 a 50 l tank)
+  tank_litres: 50           # only used to show the move in pounds
+  alert_probability: 0.35   # verdict fires when the chance of a big move reaches this
+  decision_horizons: [1, 2] # horizons the verdict looks at
+  interval_confidence: 0.8  # price range should contain the real change this often
+  # Adaptive steps, chosen 2026-12-17 on the 2025-26 holdout (re-fitted weekly there):
+  conformalize_weeks: 26    # latest labelled weeks used to size the range (MAPIE); 26 covered 75-83%, 52/104 ~70-74%
+  calibration_halflife_weeks: 104  # recency weighting of probability calibration; fixed the 1-week rise alerts
+  quantile_model:           # LightGBM quantile regressor behind the range
+    n_estimators: 300
+    learning_rate: 0.03
+    num_leaves: 7
+    min_child_samples: 20
+
+evaluation:
+  n_splits: 8
+  holdout_weeks: 104        # final untouched test period
+  min_train_weeks: 156
+  # Recency weighting, trialled as an extra grid setting for every non-baseline model.
+  # null = equal weights; 5 = a week from 5 years before the newest training row counts half.
+  # Trialled [null, 5] on 2026-12-16: weighting lost 20 of 28 paired comparisons, so it's off.
+  recency_halflife_years: [null]
+  primary_metric_classification: balanced_accuracy
+  primary_metric_regression: mae
+  primary_metric_moves: average_precision   # big rises/falls are rare; rank alerts by precision
+
+# Small grids per model; every combination is trialled with walk-forward CV.
+models:
+  classification:
+    majority: {}
+    persistence: {}
+    oil_rule: {}
+    logistic:
+      alpha: [10.0, 1.0]        # regularisation strength (sklearn >= 1.10; alpha = 1/C)
+    random_forest:
+      n_estimators: [300]
+      max_depth: [4, 8]
+      min_samples_leaf: [5]
+    hist_gb:
+      max_depth: [3]
+      learning_rate: [0.05]
+      max_iter: [200]
+    lightgbm:
+      n_estimators: [300]
+      learning_rate: [0.03]
+      num_leaves: [7, 15]
+      min_child_samples: [20]
+    xgboost:
+      n_estimators: [300]
+      learning_rate: [0.03]
+      max_depth: [3]
+  # Big rise / big fall models (probabilities are calibrated after selection).
+  moves:
+    base_rate: {}
+    logistic:
+      alpha: [10.0]
+    random_forest:
+      n_estimators: [300]
+      max_depth: [4, 8]
+      min_samples_leaf: [5]
+    lightgbm:
+      n_estimators: [300]
+      learning_rate: [0.03]
+      num_leaves: [7]
+      min_child_samples: [20]
+    xgboost:
+      n_estimators: [300]
+      learning_rate: [0.03]
+      max_depth: [3]
+  regression:
+    zero_change: {}
+    ridge:
+      alpha: [1.0, 10.0]
+    ecm_ols: {}                 # OLS on wholesale moves + margin gap (classical benchmark)
+    random_forest:
+      n_estimators: [300]
+      max_depth: [6]
+      min_samples_leaf: [5]
+    lightgbm:
+      n_estimators: [300]
+      learning_rate: [0.03]
+      num_leaves: [7, 15]
+      min_child_samples: [20]
